@@ -1,0 +1,134 @@
+name: 音效版自动构建
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 每天 UTC 20:00（北京时间 04:00）检查一次上游
+    - cron: "0 20 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: audio-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 取出工具文件
+        uses: actions/checkout@v4
+
+      - name: 拉取上游源码并打音效补丁
+        id: prep
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/OOIUa/hongguo-android.git src
+          cd src
+          git apply -p1 --whitespace=nowarn ../audio-enhance.patch
+          UPSTREAM_SHA=$(git rev-parse HEAD)
+          PATCH_SHA=$(sha256sum ../audio-enhance.patch | cut -d' ' -f1)
+          echo "stamp=upstream=$UPSTREAM_SHA patch=$PATCH_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: 判断上游是否有变化
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          prev=$(gh release list --limit 1 --json body --jq '.[0].body' 2>/dev/null || true)
+          if printf '%s' "$prev" | grep -Fq "${{ steps.prep.outputs.stamp }}"; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "上游与补丁都没变化，跳过本次构建"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 安装 JDK 17
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 安装 Android SDK
+        if: steps.gate.outputs.skip != 'true'
+        uses: android-actions/setup-android@v3
+
+      - name: 安装 SDK 组件
+        if: steps.gate.outputs.skip != 'true'
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" > /dev/null
+
+      - name: 构建
+        if: steps.gate.outputs.skip != 'true'
+        id: build
+        run: |
+          set -euo pipefail
+          cd src
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          UPSTREAM_VERSION=$(sed -n 's/.*appVersionName").orElse("\([^"]*\)").*/\1/p' app/build.gradle.kts | head -n1)
+          VERSION_CODE=$((1000000 + GITHUB_RUN_NUMBER))
+          VERSION_NAME="${UPSTREAM_VERSION}-audio.${GITHUB_RUN_NUMBER}"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "upstream_version=$UPSTREAM_VERSION" >> "$GITHUB_OUTPUT"
+          ./gradlew --no-daemon :app:assembleRelease \
+            -PappVersionCode="$VERSION_CODE" \
+            -PappVersionName="$VERSION_NAME" \
+            -PupdateRepo="${GITHUB_REPOSITORY}"
+
+      - name: 签名
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          echo "$KEYSTORE_BASE64" | base64 -d > release.keystore
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          "$BT/zipalign" -p -f 4 src/app/build/outputs/apk/release/app-release-unsigned.apk dist/raw.apk
+          "$BT/apksigner" sign \
+            --ks release.keystore \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            --ks-key-alias "$KEY_ALIAS" \
+            --min-sdk-version 26 \
+            --out dist/hongguo-audio.apk dist/raw.apk
+          rm -f dist/raw.apk release.keystore
+          "$BT/apksigner" verify --min-sdk-version 26 dist/hongguo-audio.apk
+
+      - name: 生成 update.json
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          python3 scripts/make_update_manifest.py \
+            --apk dist/hongguo-audio.apk \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag "audio-${GITHUB_RUN_NUMBER}" \
+            --version-code "${{ steps.build.outputs.version_code }}" \
+            --version-name "${{ steps.build.outputs.version_name }}" \
+            --min-sdk 26 \
+            --notes "音效增强版，基于上游 ${{ steps.build.outputs.upstream_version }}" \
+            --out dist/update.json
+          sha256sum dist/hongguo-audio.apk | tee dist/SHA256SUMS.txt
+
+      - name: 发布 Release
+        if: steps.gate.outputs.skip != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: audio-${{ github.run_number }}
+          name: 音效版 ${{ steps.build.outputs.version_name }}
+          body: |
+            音效增强版（本地音效，不依赖上游 SDK）
+            ${{ steps.prep.outputs.stamp }}
+          files: |
+            dist/hongguo-audio.apk
+            dist/update.json
+            dist/SHA256SUMS.txt
+          make_latest: true
+          prerelease: false

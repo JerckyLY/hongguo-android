@@ -1,0 +1,279 @@
+diff -ruN a/app/build.gradle.kts b/app/build.gradle.kts
+--- a/app/build.gradle.kts	2026-12-13 10:08:22.825562200 +0800
++++ b/app/build.gradle.kts	2026-12-13 10:08:23.040696700 +0800
+@@ -13,8 +13,9 @@
+         targetSdk = 36
+         versionCode = providers.gradleProperty("appVersionCode").orElse("60").get().toInt()
+         versionName = providers.gradleProperty("appVersionName").orElse("0.9.3-beta.4").get()
+-        buildConfigField("String", "UPDATE_REPOSITORY", "\"OOIUa/hongguo-android\"")
+-        buildConfigField("String", "UPDATE_MANIFEST_URL", "\"https://github.com/OOIUa/hongguo-android/releases/latest/download/update.json\"")
++        val updateRepository = providers.gradleProperty("updateRepo").orElse("OOIUa/hongguo-android").get()
++        buildConfigField("String", "UPDATE_REPOSITORY", "\"$updateRepository\"")
++        buildConfigField("String", "UPDATE_MANIFEST_URL", "\"https://github.com/$updateRepository/releases/latest/download/update.json\"")
+         testInstrumentationRunner = "com.hongguo.android.HongguoTestRunner"
+     }
+     buildTypes {
+diff -ruN a/app/src/main/java/com/hongguo/android/AudioEnhancer.kt b/app/src/main/java/com/hongguo/android/AudioEnhancer.kt
+--- a/app/src/main/java/com/hongguo/android/AudioEnhancer.kt	1970-01-01 08:00:00.000000000 +0800
++++ b/app/src/main/java/com/hongguo/android/AudioEnhancer.kt	2026-12-13 10:08:23.153920900 +0800
+@@ -0,0 +1,138 @@
++package com.hongguo.android
++
++import android.media.AudioManager
++import android.media.audiofx.BassBoost
++import android.media.audiofx.Equalizer
++import android.media.audiofx.LoudnessEnhancer
++import android.media.audiofx.Virtualizer
++import android.os.Handler
++import android.os.Looper
++import android.util.Log
++import androidx.media3.common.Player
++import androidx.media3.exoplayer.ExoPlayer
++
++/**
++ * 本地音效增强：只使用 Android 平台的 audiofx，不依赖任何厂商 SDK。
++ *
++ * 上游为了兼容 ColorOS / Android 15 的 AIDL 音频 HAL，在 AudioAttributes 上显式关闭了
++ * 平台空间化；这里改为在播放器自己的 audio session 上挂一条效果链，做出接近"空间音效"的听感：
++ *  - Virtualizer：把左右声道拉开，得到"立体感 / 声场变宽"
++ *  - BassBoost：补一点下潜
++ *  - Equalizer：轻微 V 型曲线，压一点中频浑浊
++ *  - LoudnessEnhancer：小幅响度补偿，抵消效果链带来的电平损失
++ *
++ * 每一级都可能在某些机型上不支持（尤其是 Virtualizer），失败就跳过，不影响播放本身。
++ */
++internal object AudioEnhancer {
++    private const val TAG = "AudioEnhancer"
++
++    @Volatile
++    private var enabled = true
++
++    private var session = 0
++    private var virtualizer: Virtualizer? = null
++    private var bassBoost: BassBoost? = null
++    private var equalizer: Equalizer? = null
++    private var loudness: LoudnessEnhancer? = null
++
++    /** 挂到主播放器上；audio session 变化时重建效果链。 */
++    fun attach(player: Player) {
++        player.addListener(object : Player.Listener {
++            override fun onAudioSessionIdChanged(audioSessionId: Int) {
++                apply(audioSessionId)
++            }
++        })
++        // 播放器可能已经分配过 session（例如小窗/接力过来的播放器）。
++        apply((player as? ExoPlayer)?.audioSessionId ?: 0)
++    }
++
++    fun setEnabled(value: Boolean) {
++        if (enabled == value) return
++        enabled = value
++        onMain {
++            if (value) {
++                if (session != 0) {
++                    releaseAll()
++                    createChain(session)
++                }
++            } else {
++                releaseAll()
++            }
++        }
++    }
++
++    private fun apply(id: Int) {
++        if (id == 0 || id == AudioManager.AUDIO_SESSION_ID_GENERATE) return
++        onMain {
++            if (id == session && virtualizer != null) return@onMain
++            releaseAll()
++            session = id
++            if (!enabled) return@onMain
++            createChain(id)
++        }
++    }
++
++    private fun createChain(id: Int) {
++        virtualizer = runCatching {
++            Virtualizer(0, id).apply {
++                runCatching { if (strengthSupported) setStrength(650) }
++                setEnabled(true)
++            }
++        }.onFailure { Log.w(TAG, "Virtualizer unavailable: ${it.message}") }.getOrNull()
++
++        bassBoost = runCatching {
++            BassBoost(0, id).apply {
++                runCatching { if (strengthSupported) setStrength(380) }
++                setEnabled(true)
++            }
++        }.onFailure { Log.w(TAG, "BassBoost unavailable: ${it.message}") }.getOrNull()
++
++        equalizer = runCatching {
++            Equalizer(0, id).apply {
++                val range = bandLevelRange
++                val min = range[0].toInt()
++                val max = range[1].toInt()
++                for (band in 0 until numberOfBands.toInt()) {
++                    val freq = getCenterFreq(band.toShort())
++                    val gain = when {
++                        freq <= 250 -> 300
++                        freq <= 1_000 -> 100
++                        freq <= 4_000 -> 0
++                        else -> 150
++                    }.coerceIn(min, max)
++                    setBandLevel(band.toShort(), gain.toShort())
++                }
++                setEnabled(true)
++            }
++        }.onFailure { Log.w(TAG, "Equalizer unavailable: ${it.message}") }.getOrNull()
++
++        loudness = runCatching {
++            LoudnessEnhancer(id).apply {
++                setTargetGain(150)
++                setEnabled(true)
++            }
++        }.onFailure { Log.w(TAG, "LoudnessEnhancer unavailable: ${it.message}") }.getOrNull()
++
++        Log.i(
++            TAG,
++            "audio session $id: virtualizer=${virtualizer != null} bass=${bassBoost != null} " +
++                "eq=${equalizer != null} loudness=${loudness != null}",
++        )
++    }
++
++    private fun releaseAll() {
++        runCatching { virtualizer?.release() }
++        runCatching { bassBoost?.release() }
++        runCatching { equalizer?.release() }
++        runCatching { loudness?.release() }
++        virtualizer = null
++        bassBoost = null
++        equalizer = null
++        loudness = null
++    }
++
++    private fun onMain(block: () -> Unit) {
++        if (Looper.myLooper() == Looper.getMainLooper()) block()
++        else Handler(Looper.getMainLooper()).post(block)
++    }
++}
+diff -ruN a/app/src/main/java/com/hongguo/android/HongguoViewModel.kt b/app/src/main/java/com/hongguo/android/HongguoViewModel.kt
+--- a/app/src/main/java/com/hongguo/android/HongguoViewModel.kt	2026-12-13 10:08:22.997968800 +0800
++++ b/app/src/main/java/com/hongguo/android/HongguoViewModel.kt	2026-12-13 10:08:23.105411800 +0800
+@@ -163,6 +163,7 @@
+     val autoPlayNext: Boolean = true,
+     val preloadNext: Boolean = true,
+     val preloadRecommend: Boolean = true,
++    val audioEnhance: Boolean = true,
+     val autoPictureInPicture: Boolean = false,
+     val backgroundPlayback: Boolean = false,
+     val portraitHideStatusBar: Boolean = false,
+@@ -216,6 +217,7 @@
+         searchHistory = loadSearchHistory(preferences),
+         autoPlayNext = preferences.getBoolean("auto_play_next", true), preloadNext = preferences.getBoolean("preload_next", true),
+         preloadRecommend = preferences.getBoolean("preload_recommend", true),
++        audioEnhance = preferences.getBoolean("audio_enhance", true),
+         autoPictureInPicture = preferences.getBoolean("auto_picture_in_picture", false),
+         backgroundPlayback = preferences.getBoolean("background_playback", false),
+         portraitHideStatusBar = preferences.getBoolean("portrait_hide_status_bar", false),
+@@ -443,6 +445,7 @@
+     }
+ 
+     init {
++        AudioEnhancer.setEnabled(mutableState.value.audioEnhance)
+         viewModelScope.launch(Dispatchers.IO) { library.reload() }
+         viewModelScope.launch {
+             accounts.state.map { it.profile?.id }.distinctUntilChanged().collectLatest { owner ->
+@@ -925,6 +928,11 @@
+         mutableState.update { it.copy(preloadNext = enabled) }
+         if (enabled) { prefetchAttemptedFor = -1; prefetchNext() } else discardPrefetch()
+     }
++    fun setAudioEnhance(enabled: Boolean) {
++        preferences.edit { putBoolean("audio_enhance", enabled) }
++        mutableState.update { it.copy(audioEnhance = enabled) }
++        AudioEnhancer.setEnabled(enabled)
++    }
+     fun setAutoPictureInPicture(enabled: Boolean) {
+         preferences.edit { putBoolean("auto_picture_in_picture", enabled) }
+         mutableState.update { it.copy(autoPictureInPicture = enabled) }
+diff -ruN a/app/src/main/java/com/hongguo/android/MyScreen.kt b/app/src/main/java/com/hongguo/android/MyScreen.kt
+--- a/app/src/main/java/com/hongguo/android/MyScreen.kt	2026-12-13 10:08:23.009275600 +0800
++++ b/app/src/main/java/com/hongguo/android/MyScreen.kt	2026-12-13 10:08:23.113934000 +0800
+@@ -978,6 +978,17 @@
+                     modifier = Modifier.padding(horizontal = 16.dp),
+                 )
+                 SettingSwitch(
++                    title = "空间音效增强",
++                    subtitle = "本机音效：拉宽声场、增强低频，可随时关闭对比",
++                    checked = state.audioEnhance,
++                    tag = "settings_audio_enhance",
++                    onChange = model::setAudioEnhance,
++                )
++                HorizontalDivider(
++                    color = Line.copy(alpha = 0.55f),
++                    modifier = Modifier.padding(horizontal = 16.dp),
++                )
++                SettingSwitch(
+                     title = "下一集预加载",
+                     subtitle = "提前准备少量内容，关闭可节省流量",
+                     checked = state.preloadNext,
+diff -ruN a/app/src/main/java/com/hongguo/android/VideoPlayer.kt b/app/src/main/java/com/hongguo/android/VideoPlayer.kt
+--- a/app/src/main/java/com/hongguo/android/VideoPlayer.kt	2026-12-13 10:08:22.930889300 +0800
++++ b/app/src/main/java/com/hongguo/android/VideoPlayer.kt	2026-12-13 10:08:23.138844400 +0800
+@@ -70,7 +70,11 @@
+  * inconsistently on Android 15+/ColorOS AIDL audio HALs).
+  */
+ @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+-internal fun createVideoPlayer(context: Context, loadControl: DefaultLoadControl): ExoPlayer {
++internal fun createVideoPlayer(
++    context: Context,
++    loadControl: DefaultLoadControl,
++    enhanceAudio: Boolean = false,
++): ExoPlayer {
+     val app = context.applicationContext
+     // Media3's default PCM output lets Sonic adjust playback speed while preserving pitch.
+     val renderers = DefaultRenderersFactory(app).setEnableDecoderFallback(true)
+@@ -79,11 +83,13 @@
+         .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+         .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_NEVER)
+         .build()
+-    return ExoPlayer.Builder(app, renderers)
++    val player = ExoPlayer.Builder(app, renderers)
+         .setLoadControl(loadControl)
+         .setAudioAttributes(audioAttributes, true)
+         .setHandleAudioBecomingNoisy(true)
+         .build()
++    if (enhanceAudio) AudioEnhancer.attach(player)
++    return player
+ }
+ 
+ internal data class VideoPlaybackUi(
+@@ -525,10 +531,14 @@
+             try {
+                 val quality = model.state.value.playbackQuality
+                 val transferred = video?.let { model.immersivePlayback.takeForPlayer(it, quality) }
+-                val active = transferred?.player ?: createVideoPlayer(context, DefaultLoadControl.Builder()
+-                    .setBufferDurationsMs(5_000, 20_000, 500, 1_000)
+-                    .setTargetBufferBytes(16 * 1024 * 1024)
+-                    .setPrioritizeTimeOverSizeThresholds(true).build())
++                val active = transferred?.player ?: createVideoPlayer(
++                    context,
++                    DefaultLoadControl.Builder()
++                        .setBufferDurationsMs(5_000, 20_000, 500, 1_000)
++                        .setTargetBufferBytes(16 * 1024 * 1024)
++                        .setPrioritizeTimeOverSizeThresholds(true).build(),
++                    enhanceAudio = true,
++                )
+                 created = active
+                 if (transferred != null) {
+                     val slot = transferred.slot
+diff -ruN a/app/src/main/java/com/hongguo/tv/TvFeed.kt b/app/src/main/java/com/hongguo/tv/TvFeed.kt
+--- a/app/src/main/java/com/hongguo/tv/TvFeed.kt	2026-12-13 10:08:22.883702900 +0800
++++ b/app/src/main/java/com/hongguo/tv/TvFeed.kt	2026-12-13 10:08:23.179527300 +0800
+@@ -82,7 +82,7 @@
+             source = handle
+             val control = DefaultLoadControl.Builder().setBufferDurationsMs(3_000, 15_000, 500, 1_000)
+                 .setTargetBufferBytes(6 * 1024 * 1024).setPrioritizeTimeOverSizeThresholds(true).build()
+-            val created = createVideoPlayer(context, control)
++            val created = createVideoPlayer(context, control, enhanceAudio = true)
+             player = created
+             watchTime = WatchTimeBinding(model.watchTimeTracker, created, lifecycle, Lifecycle.State.RESUMED)
+             val failure = CompletableDeferred<Unit>()
